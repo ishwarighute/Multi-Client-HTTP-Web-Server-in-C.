@@ -1,0 +1,475 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/stat.h>
+
+#define PORT 8080
+#define BUFFER_SIZE 8192
+#define MAX_CLIENTS FD_SETSIZE
+#define WEB_ROOT "www"
+
+volatile sig_atomic_t running = 1;
+
+int server_fd;
+
+typedef struct {
+    int fd;
+    char buffer[BUFFER_SIZE];
+    int received;
+} Client;
+
+Client clients[MAX_CLIENTS];
+
+/* Graceful shutdown */
+void handle_signal(int signal) {
+    (void)signal;
+    running = 0;
+}
+
+/* MIME type mapping */
+const char *get_mime_type(const char *path) {
+
+    const char *ext = strrchr(path, '.');
+
+    if (!ext) return "application/octet-stream";
+
+    if (strcmp(ext, ".html") == 0) return "text/html";
+    if (strcmp(ext, ".css") == 0) return "text/css";
+    if (strcmp(ext, ".js") == 0) return "application/javascript";
+    if (strcmp(ext, ".json") == 0) return "application/json";
+    if (strcmp(ext, ".png") == 0) return "image/png";
+    if (strcmp(ext, ".jpg") == 0 ||
+        strcmp(ext, ".jpeg") == 0) return "image/jpeg";
+    if (strcmp(ext, ".gif") == 0) return "image/gif";
+    if (strcmp(ext, ".svg") == 0) return "image/svg+xml";
+    if (strcmp(ext, ".txt") == 0) return "text/plain";
+    if (strcmp(ext, ".pdf") == 0) return "application/pdf";
+    if (strcmp(ext, ".ico") == 0) return "image/x-icon";
+
+    return "application/octet-stream";
+}
+
+/* Send HTTP response */
+void send_response(int fd, int status,
+                   const char *message,
+                   const char *type,
+                   const char *body,
+                   size_t length) {
+
+    char header[1024];
+
+    int header_length = snprintf(
+        header,
+        sizeof(header),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "\r\n",
+        status,
+        message,
+        type,
+        length
+    );
+
+    send(fd, header, header_length, MSG_NOSIGNAL);
+
+    if (body && length > 0) {
+        send(fd, body, length, MSG_NOSIGNAL);
+    }
+}
+
+/* Error response */
+void send_error(int fd, int status,
+                const char *message) {
+
+    char body[512];
+
+    snprintf(
+        body,
+        sizeof(body),
+        "<html><body><h1>%d %s</h1></body></html>",
+        status,
+        message
+    );
+
+    send_response(
+        fd,
+        status,
+        message,
+        "text/html",
+        body,
+        strlen(body)
+    );
+}
+
+/* Serve requested file */
+void serve_file(int fd, const char *path) {
+
+    char full_path[PATH_MAX];
+
+    if (snprintf(full_path, sizeof(full_path),
+                 "%s%s", WEB_ROOT, path) >= sizeof(full_path)) {
+        send_error(fd, 400, "Bad Request");
+        return;
+    }
+
+    /* Prevent directory traversal */
+    if (strstr(path, "..") != NULL) {
+        send_error(fd, 403, "Forbidden");
+        return;
+    }
+
+    struct stat file_stat;
+
+    if (stat(full_path, &file_stat) < 0) {
+        send_error(fd, 404, "Not Found");
+        return;
+    }
+
+    if (!S_ISREG(file_stat.st_mode)) {
+        send_error(fd, 404, "Not Found");
+        return;
+    }
+
+    FILE *file = fopen(full_path, "rb");
+
+    if (!file) {
+        send_error(fd, 404, "Not Found");
+        return;
+    }
+
+    char header[1024];
+
+    const char *mime = get_mime_type(full_path);
+
+    int header_length = snprintf(
+        header,
+        sizeof(header),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %ld\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        mime,
+        (long)file_stat.st_size
+    );
+
+    send(fd, header, header_length, MSG_NOSIGNAL);
+
+    char buffer[BUFFER_SIZE];
+
+    size_t bytes;
+
+    while ((bytes = fread(buffer, 1, sizeof(buffer), file)) > 0) {
+
+        size_t sent = 0;
+
+        while (sent < bytes) {
+
+            ssize_t result = send(
+                fd,
+                buffer + sent,
+                bytes - sent,
+                MSG_NOSIGNAL
+            );
+
+            if (result <= 0) {
+                fclose(file);
+                return;
+            }
+
+            sent += result;
+        }
+    }
+
+    fclose(file);
+}
+
+/* Parse HTTP request */
+void process_request(int fd, char *request) {
+
+    char method[16];
+    char path[PATH_MAX];
+
+    if (sscanf(request, "%15s %4095s", method, path) != 2) {
+        send_error(fd, 400, "Bad Request");
+        return;
+    }
+
+    if (strcmp(method, "GET") != 0 &&
+        strcmp(method, "HEAD") != 0) {
+
+        send_error(fd, 405, "Method Not Allowed");
+        return;
+    }
+
+    /* Remove query string */
+    char *query = strchr(path, '?');
+
+    if (query) {
+        *query = '\0';
+    }
+
+    if (strcmp(path, "/") == 0) {
+        strcpy(path, "/index.html");
+    }
+
+    if (strcmp(method, "HEAD") == 0) {
+        char full_path[PATH_MAX];
+
+        snprintf(full_path, sizeof(full_path),
+                 "%s%s", WEB_ROOT, path);
+
+        if (strstr(path, "..") != NULL) {
+            send_error(fd, 403, "Forbidden");
+            return;
+        }
+
+        struct stat st;
+
+        if (stat(full_path, &st) < 0 || !S_ISREG(st.st_mode)) {
+            send_error(fd, 404, "Not Found");
+            return;
+        }
+
+        char header[1024];
+
+        int len = snprintf(
+            header,
+            sizeof(header),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %ld\r\n"
+            "Connection: close\r\n\r\n",
+            get_mime_type(full_path),
+            (long)st.st_size
+        );
+
+        send(fd, header, len, MSG_NOSIGNAL);
+        return;
+    }
+
+    serve_file(fd, path);
+}
+
+/* Initialize clients */
+void initialize_clients() {
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i].fd = -1;
+        clients[i].received = 0;
+    }
+}
+
+/* Add new client */
+void add_client(int fd) {
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+
+        if (clients[i].fd == -1) {
+
+            clients[i].fd = fd;
+            clients[i].received = 0;
+
+            printf("New client connected: %d\n", fd);
+
+            return;
+        }
+    }
+
+    close(fd);
+}
+
+/* Remove client */
+void remove_client(int index) {
+
+    if (clients[index].fd != -1) {
+
+        printf("Client disconnected: %d\n",
+               clients[index].fd);
+
+        close(clients[index].fd);
+
+        clients[index].fd = -1;
+        clients[index].received = 0;
+    }
+}
+
+/* Main server */
+int main() {
+
+    struct sockaddr_in address;
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    initialize_clients();
+
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (server_fd < 0) {
+        perror("Socket creation failed");
+        return 1;
+    }
+
+    int opt = 1;
+
+    setsockopt(
+        server_fd,
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        &opt,
+        sizeof(opt)
+    );
+
+    memset(&address, 0, sizeof(address));
+
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(PORT);
+
+    if (bind(server_fd,
+             (struct sockaddr *)&address,
+             sizeof(address)) < 0) {
+
+        perror("Bind failed");
+        close(server_fd);
+        return 1;
+    }
+
+    if (listen(server_fd, 10) < 0) {
+
+        perror("Listen failed");
+        close(server_fd);
+        return 1;
+    }
+
+    printf("\nHTTP Server Started!\n");
+    printf("Open: http://localhost:%d\n", PORT);
+    printf("Press CTRL+C to stop the server.\n\n");
+
+    while (running) {
+
+        fd_set readfds;
+
+        FD_ZERO(&readfds);
+
+        FD_SET(server_fd, &readfds);
+
+        int max_fd = server_fd;
+
+        /* Add all client sockets */
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+
+            if (clients[i].fd != -1) {
+
+                FD_SET(clients[i].fd, &readfds);
+
+                if (clients[i].fd > max_fd) {
+                    max_fd = clients[i].fd;
+                }
+            }
+        }
+
+        /* Monitor multiple connections */
+        int activity = select(
+            max_fd + 1,
+            &readfds,
+            NULL,
+            NULL,
+            NULL
+        );
+
+        if (activity < 0) {
+
+            if (errno == EINTR) {
+                continue;
+            }
+
+            perror("Select error");
+            break;
+        }
+
+        /* Accept new connections */
+        if (FD_ISSET(server_fd, &readfds)) {
+
+            int new_socket = accept(
+                server_fd,
+                NULL,
+                NULL
+            );
+
+            if (new_socket >= 0) {
+                add_client(new_socket);
+            }
+        }
+
+        /* Handle existing clients */
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+
+            int client_fd = clients[i].fd;
+
+            if (client_fd != -1 &&
+                FD_ISSET(client_fd, &readfds)) {
+
+                ssize_t bytes = recv(
+                    client_fd,
+                    clients[i].buffer + clients[i].received,
+                    BUFFER_SIZE - clients[i].received - 1,
+                    0
+                );
+
+                if (bytes <= 0) {
+                    remove_client(i);
+                    continue;
+                }
+
+                clients[i].received += bytes;
+
+                clients[i].buffer[clients[i].received] = '\0';
+
+                if (strstr(clients[i].buffer, "\r\n\r\n")) {
+
+                    process_request(
+                        client_fd,
+                        clients[i].buffer
+                    );
+
+                    remove_client(i);
+                }
+                else if (clients[i].received >= BUFFER_SIZE - 1) {
+
+                    send_error(client_fd, 413, "Request Too Large");
+                    remove_client(i);
+                }
+            }
+        }
+    }
+
+    /* Graceful shutdown */
+    printf("\nShutting down server...\n");
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        remove_client(i);
+    }
+
+    close(server_fd);
+
+    printf("All resources cleaned up.\n");
+    printf("Server stopped successfully.\n");
+
+    return 0;
+}

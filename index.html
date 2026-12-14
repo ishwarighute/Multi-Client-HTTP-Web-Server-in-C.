@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Multi Client HTTP Server</title>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <header>
+        <h1>HTTP Web Server</h1>
+        <p>Multi-Client Connection Management</p>
+    </header>
+
+    <main>
+
+        <section class="card">
+
+            <h2>Server Status</h2>
+
+            <p class="status">Server is Running</p>
+
+            <p>Port: 8080</p>
+
+            <p>Protocol: HTTP</p>
+
+            <p>Connection Management: select()</p>
+
+        </section>
+
+        <section class="card">
+
+            <h2>Project Features</h2>
+
+            <ul>
+                <li>MIME Type Support</li>
+                <li>HTTP Request Parsing</li>
+                <li>Static File Serving</li>
+                <li>Multiple Client Connections</li>
+                <li>Graceful Shutdown</li>
+            </ul>
+
+        </section>
+
+        <section class="card">
+
+            <h2>Welcome!</h2>
+
+            <p>
+                This is a simple HTTP server developed using
+                the C programming language and socket programming.
+            </p>
+
+            <button onclick="showMessage()">
+                Test Server
+            </button>
+
+            <p id="message"></p>
+
+        </section>
+
+        <a href="about.html">About Project</a>
+
+    </main>
+
+    <footer>
+        <p>Multi-Client HTTP Server | Developed in C</p>
+    </footer>
+
+    <script src="script.js"></script>
+
+</body>
+</html>
